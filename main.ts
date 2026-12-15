@@ -15,20 +15,22 @@ import { runBot, type OrderInput } from './vendor/makefun-bot.ts';
 
 const SOL = 1_000_000_000n;
 const MAX_STAKE = 90_000_000n; // 0.09 SOL ceiling; the 1%-of-reserve cap usually binds first
+// (revision sweep: 0.05 and 0.12 both graded worse on the dev set)
 const MIN_STAKE = 30_000_000n; // never bother below 0.03 SOL (bar is 0.01; fees eat dust)
-const MAX_POSITIONS = 5;
-const MAX_ENTRIES = 48;
+const MAX_POSITIONS = 3; // fewer concurrent rents: only the best waves, less fee bleed
+const MAX_ENTRIES = 48; // revision sweep: caps of 30/24 graded worse
 const MIN_RESERVE = 35n * SOL / 10n; // 3.5 SOL real reserve: cap then allows >= ~0.032 SOL
 const MAX_RESERVE = 25n * SOL;
 const MAX_AGE_SLOTS = 2_500;
 const FAST = 90; // acceleration window, slots
 const BASE = 360; // baseline window before the fast window
 const PEAK_LOOKBACK = 2_500;
-const TIME_STOP_SLOTS = 750;
-const STOP_LOSS = 0.925;
-const TRAIL_ARM = 1.12;
-const TRAIL_GIVEBACK = 0.05;
-const TAKE_PROFIT = 2.5;
+const TIME_STOP_SLOTS = 1_200; // slow starters need room; dead-money tier still cuts noise
+const STOP_LOSS = 0.925; // revision sweep: 0.94 and 0.90 both graded worse
+const TRAIL_ARM = 1.12; // revision: arming at 1.08 graded worse (shaken out)
+const TRAIL_GIVEBACK = 0.05; // revision sweep: 0.035 and 0.07 both graded worse
+const TAKE_PROFIT = 1.6; // bank a 60% net runner instead of round-tripping it
+// (revision sweep on dev: 2.5 -> -0.0317 SOL, 1.6 -> -0.0247, 1.35/1.8 worse)
 
 interface Print {
   slot: number;
@@ -113,6 +115,9 @@ await runBot({
       const drained = h.entryReserve > 0n && curve.real_quote_reserves * 100n < h.entryReserve * 70n;
       // Dead money: no follow-through in ~160 slots means the wave was noise; the
       // slot is worth more than the hope, and the exit is still cheap here.
+      // (A tighter two-tier fee-aware version was tried in revision and
+      // graded far worse on the dev set: it cut slow starters that later
+      // paid for the stops, so the single patient tier stays.)
       const dead = age >= 160 && h.peakRatio < 1.03 && ratio < 0.985;
       const leave =
         ratio >= TAKE_PROFIT ||
@@ -186,6 +191,10 @@ await runBot({
         if (creatorSold || peak <= 0 || fastStart <= 0) continue;
 
         // The wave itself: real size, buy-dominated, broad, not one whale.
+        // (Tightening these gates in revision graded far worse on the dev
+        // set: the eventual runners mostly entered as marginal waves, and
+        // stricter gates mostly changed which mints occupied the slots.
+        // Selectivity lives in the ranking below, not in harder gates.)
         const flow = fastBuy + fastSell;
         if (fastBuy < 0.9 * scale || flow <= 0 || fastBuy / flow < 0.68) continue;
         if (buyers.size < (behind ? 4 : 5)) continue;
@@ -199,15 +208,18 @@ await runBot({
         if (chg < -0.05 || chg > 0.45) continue;
         if (now < peak * 0.88) continue;
 
-        // Rank: breadth and acceleration first, raw size second, late price last.
+        // Rank: breadth and acceleration first, raw size second, late price
+        // last. Breadth is log-scaled so the 15th buyer adds less than the
+        // 6th, and concentration is penalised harder: a wave one wallet can
+        // unwind alone is not breadth, however large it prints.
         const accel = baseRate > 0 ? Math.min(fastRate / baseRate, 6) : 6;
         const score =
           Math.log1p(fastBuy) * 2 +
-          buyers.size * 0.35 +
+          Math.log1p(buyers.size) * 1.4 +
           accel * 0.5 +
-          (fastBuy / flow) * 2 -
-          Math.max(chg, 0) * 1.5 -
-          (biggestBuy / fastBuy) * 1.5;
+          (fastBuy / flow) * 2.5 -
+          Math.max(chg, 0) * 2 -
+          (biggestBuy / fastBuy) * 2.5;
         candidates.push({ mint: e.mint, score, amount, reserve: curve.real_quote_reserves });
       }
 
